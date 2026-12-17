@@ -34,14 +34,14 @@ from sshpilot.plugins.api import (
 )
 
 
-AWS_MISSING = (
-    "SSM connections need two programs from Amazon, and the AWS CLI ('aws') "
-    "is not installed.\n\n"
-    "AWS CLI v2:\n"
-    "https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html\n\n"
-    "Session Manager plugin:\n"
+AWS_CLI = (
+    "Get the AWS CLI",
+    "https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html",
+)
+SESSION_MANAGER_PLUGIN = (
+    "Get the Session Manager plugin",
     "https://docs.aws.amazon.com/systems-manager/latest/userguide/"
-    "session-manager-working-with-install-plugin.html"
+    "session-manager-working-with-install-plugin.html",
 )
 
 
@@ -93,14 +93,41 @@ def build_ssm_argv(data: Dict[str, Any], aws_bin: str, *,
     return argv
 
 
+def missing_programs(has_aws: bool, has_plugin: bool) -> ProtocolError:
+    """The error for whichever of Amazon's two programs is not installed."""
+    if not has_aws and not has_plugin:
+        title, links = "Two Amazon programs are needed", [AWS_CLI, SESSION_MANAGER_PLUGIN]
+        text = "Install both, then try again."
+    elif not has_aws:
+        title, links = "The AWS CLI is not installed", [AWS_CLI]
+        text = "Install it, then try again."
+    else:
+        title = "Amazon's Session Manager plugin is not installed"
+        links = [SESSION_MANAGER_PLUGIN]
+        text = "Install it, then try again."
+    try:
+        from sshpilot.plugins.api import SetupRequired  # plugin API 1.19: buttons
+    except ImportError:
+        return ProtocolError("\n\n".join(
+            [title, text, *(f"{label}:\n{url}" for label, url in links)]))
+    return SetupRequired(title, text, links)
+
+
 def _find_aws() -> Tuple[str, bool]:
-    """The AWS CLI to run, and whether it lives on the Flatpak host."""
+    """The AWS CLI to run, and whether it lives on the Flatpak host.
+
+    The CLI starts ``session-manager-plugin`` from the same ``PATH``, so both
+    are looked for in the same place.
+    """
     aws = shutil.which("aws")
-    if aws:
-        return aws, False
-    if _is_flatpak() and _host_has("aws"):
-        return "aws", True
-    raise ProtocolError(AWS_MISSING)
+    on_host = not aws and _is_flatpak()
+    if on_host:
+        has_aws, has_plugin = _host_has("aws"), _host_has("session-manager-plugin")
+    else:
+        has_aws, has_plugin = bool(aws), bool(shutil.which("session-manager-plugin"))
+    if not (has_aws and has_plugin):
+        raise missing_programs(has_aws, has_plugin)
+    return aws or "aws", on_host
 
 
 # --- suggestions for the connection editor (called off the UI thread) ---------
@@ -113,9 +140,8 @@ def _command_line(argv: List[str]) -> str:
     return local_command_line(argv)
 
 
-def _run_aws(ctx: Any, args: List[str]) -> str:
+def _run_aws(ctx: Any, aws: str, args: List[str]) -> str:
     """Output of one read-only AWS CLI command; its own error text on failure."""
-    aws, _on_host = _find_aws()  # run_local_command reaches the host by itself
     result = ctx.run_local_command(_command_line([aws, *args]), timeout=20)
     if result.exit_code != 0:
         raise RuntimeError((result.stderr or result.stdout or "").strip()
@@ -124,7 +150,8 @@ def _run_aws(ctx: Any, args: List[str]) -> str:
 
 
 def suggest_profiles(values: Dict[str, Any], ctx: Any) -> List[Tuple[str, str]]:
-    out = _run_aws(ctx, ["configure", "list-profiles"])
+    aws, _on_host = _find_aws()  # run_local_command reaches the host by itself
+    out = _run_aws(ctx, aws, ["configure", "list-profiles"])
     return [(name, name) for name in map(str.strip, out.splitlines()) if name]
 
 
@@ -134,6 +161,7 @@ def suggest_instances(values: Dict[str, Any], ctx: Any) -> List[Tuple[str, str]]
 
     The two lists need different AWS permissions. One of them is enough.
     """
+    aws, _on_host = _find_aws()
     scope: List[str] = []
     for key, flag in (("profile", "--profile"), ("region", "--region")):
         value = (values.get(key) or "").strip()
@@ -143,10 +171,10 @@ def suggest_instances(values: Dict[str, Any], ctx: Any) -> List[Tuple[str, str]]
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         managed = pool.submit(
-            _run_aws, ctx, ["ssm", "describe-instance-information", *scope])
+            _run_aws, ctx, aws, ["ssm", "describe-instance-information", *scope])
         running = pool.submit(
-            _run_aws, ctx, ["ec2", "describe-instances", "--filters",
-                            "Name=instance-state-name,Values=running", *scope])
+            _run_aws, ctx, aws, ["ec2", "describe-instances", "--filters",
+                                 "Name=instance-state-name,Values=running", *scope])
     if managed.exception() and running.exception():
         raise managed.exception()
     return merge_instances(

@@ -81,7 +81,7 @@ def test_summary_is_the_instance_id():
 def test_build_spawn_uses_which(monkeypatch):
     mod = _load()
     monkeypatch.setattr(mod.shutil, "which",
-                        lambda name: "/usr/bin/aws" if name == "aws" else None)
+                        lambda name: f"/usr/bin/{name}")
     spec = mod.AwsSsmBackend().build_spawn(_Conn(instance_id="i-9"), None)
     assert spec.argv == ["/usr/bin/aws", "ssm", "start-session", "--target", "i-9"]
 
@@ -102,14 +102,39 @@ def test_activate_registers_protocol():
     assert registry_mod.protocol_registry().get_or_none("ssm") is not None
 
 
-def test_missing_aws_message_links_both_downloads(monkeypatch):
+@pytest.mark.parametrize("installed, shown, not_shown", [
+    ((), ["getting-started-install", "working-with-install-plugin"], []),
+    (("aws",), ["working-with-install-plugin"], ["getting-started-install"]),
+    (("session-manager-plugin",), ["getting-started-install"],
+     ["working-with-install-plugin"]),
+])
+@pytest.mark.parametrize("flatpak", [False, True])
+def test_only_the_missing_programs_are_named(monkeypatch, installed, shown, not_shown, flatpak):
     mod = _load()
-    monkeypatch.setattr(mod.shutil, "which", lambda name: None)
-    monkeypatch.setattr(mod, "_is_flatpak", lambda: False)
-    with pytest.raises(mod.ProtocolError) as error:
-        mod.AwsSsmBackend().build_spawn(_Conn(instance_id="i-9"), None)
-    assert "getting-started-install" in str(error.value)
-    assert "session-manager-working-with-install-plugin" in str(error.value)
+    monkeypatch.setattr(mod.shutil, "which", lambda name: (
+        f"/usr/bin/{name}" if name in installed and not flatpak else None))
+    monkeypatch.setattr(mod, "_is_flatpak", lambda: flatpak)
+    monkeypatch.setattr(mod, "_host_has", lambda name: name in installed)
+    for call in (
+        lambda: mod.AwsSsmBackend().build_spawn(_Conn(instance_id="i-9"), None),
+        lambda: mod.suggest_instances({}, None),
+        lambda: mod.suggest_profiles({}, None),
+    ):
+        with pytest.raises(mod.ProtocolError) as error:
+            call()
+        assert all(part in str(error.value) for part in shown)
+        assert not any(part in str(error.value) for part in not_shown)
+
+
+def test_missing_programs_without_buttons_keeps_the_addresses(monkeypatch):
+    """sshPilot before plugin API 1.19 has no SetupRequired."""
+    import sshpilot.plugins.api as api
+
+    mod = _load()
+    monkeypatch.delattr(api, "SetupRequired", raising=False)
+    error = mod.missing_programs(False, False)
+    assert type(error) is mod.ProtocolError
+    assert mod.AWS_CLI[1] in str(error) and mod.SESSION_MANAGER_PLUGIN[1] in str(error)
 
 
 class _Result:
