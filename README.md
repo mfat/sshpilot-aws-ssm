@@ -15,7 +15,10 @@ aws ssm start-session --target <instance-id> [--profile …] [--region …] [--d
   plus Amazon's **[Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html)**
   (`session-manager-plugin`), both installed and on `PATH`. They are two
   separate downloads.
-- AWS credentials configured for the CLI (profiles, SSO, or environment).
+- A sign-in the AWS CLI can use (`aws login`, SSO, profiles, or environment).
+  SSH Pilot versions after 6.6.1 offer the browser sign-in themselves when there
+  is none or it has expired; with an older one, run `aws login` in a terminal.
+  Company single sign-on needs `aws configure sso` once.
   **This plugin stores no credentials** — auth is delegated entirely to the CLI.
 - Under Flatpak the host's `aws` is used via `flatpak-spawn --host` when it isn't
   present inside the sandbox.

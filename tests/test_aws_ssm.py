@@ -216,6 +216,161 @@ def test_fields_still_load_on_an_sshpilot_without_suggestions(monkeypatch):
     assert len(mod.AwsSsmBackend().connection_fields()) == 4
 
 
+NO_REGION = _Result(stderr="aws: [ERROR]: An error occurred (NoRegion): You must "
+                           "specify a region.", exit_code=253)
+NO_CREDENTIALS = _Result(stderr="aws: [ERROR]: An error occurred (NoCredentials): "
+                                "Unable to locate credentials.", exit_code=253)
+LOGIN_EXPIRED = _Result(stderr="aws: [ERROR]: Error loading login session token: Unable "
+                               "to load a existing login session, Please reauthenticate "
+                               "with 'aws login'.", exit_code=255)
+SSO_EXPIRED = _Result(stderr="aws: [ERROR]: Error loading SSO Token: Token for corp "
+                             "does not exist", exit_code=255)
+BAD_KEY = _Result(stderr="An error occurred (InvalidClientTokenId)", exit_code=254)
+UNSET = _Result(exit_code=1)
+
+buttons = pytest.mark.skipif(
+    not hasattr(__import__("sshpilot.plugins.api", fromlist=["x"]), "SetupAction"),
+    reason="sshPilot without plugin API 1.19")
+
+
+def _words(commands):
+    return [shlex.split(command) for command in commands]
+
+
+@buttons
+@pytest.mark.parametrize("failure", [NO_CREDENTIALS, LOGIN_EXPIRED])
+def test_not_signed_in_offers_the_browser_sign_in(aws_mod, failure):
+    ctx = _AwsCtx(configure=UNSET, sts=failure, ssm=failure, ec2=failure)
+    values = {"profile": "my prod", "region": "eu-west-1"}
+    with pytest.raises(aws_mod.ProtocolError) as error:
+        aws_mod.suggest_instances(values, ctx)
+    action = error.value.action
+    assert not action.choices
+    assert _words(action.commands(None)) == [
+        ["/opt/aws", "login", "--profile", "my prod", "--region", "eu-west-1"]]
+    again = aws_mod.AwsSsmBackend().check_setup(values, ctx)
+    assert again.title == error.value.title == "Sign in to AWS"
+
+
+@buttons
+def test_first_sign_in_asks_for_the_region_and_saves_it(aws_mod):
+    ctx = _AwsCtx(configure=UNSET, sts=NO_CREDENTIALS, ssm=NO_REGION, ec2=NO_REGION)
+    with pytest.raises(aws_mod.ProtocolError) as error:
+        aws_mod.suggest_instances({}, ctx)
+    action = error.value.action
+    assert action.default in dict(action.choices)
+    assert _words(action.commands("eu-central-1")) == [
+        ["/opt/aws", "login", "--region", "eu-central-1"],
+        ["/opt/aws", "configure", "set", "region", "eu-central-1"]]
+
+
+@buttons
+def test_signed_in_without_a_region_asks_only_for_the_region(aws_mod):
+    ctx = _AwsCtx(sts=_Result("{}"), ssm=NO_REGION, ec2=NO_REGION)
+    with pytest.raises(aws_mod.ProtocolError) as error:
+        aws_mod.suggest_instances({"profile": "p"}, ctx)
+    assert _words(error.value.action.commands("eu-west-2")) == [
+        ["/opt/aws", "configure", "set", "region", "eu-west-2", "--profile", "p"]]
+
+
+@buttons
+def test_company_sign_in_uses_the_profiles_own_kind(aws_mod):
+    ctx = _AwsCtx(configure=_Result("corp\n"), ssm=SSO_EXPIRED, ec2=SSO_EXPIRED)
+    with pytest.raises(aws_mod.ProtocolError) as error:
+        aws_mod.suggest_instances({"profile": "corp"}, ctx)
+    assert _words(error.value.action.commands(None)) == [
+        ["/opt/aws", "sso", "login", "--profile", "corp"]]
+
+
+IDENTITY = _Result(json.dumps({"Account": "123456789012",
+                               "Arn": "arn:aws:iam::123456789012:user/team/mfat"}))
+
+
+class _SettingsCtx(_AwsCtx):
+    """Like _AwsCtx, with ``aws configure get`` answered per setting."""
+
+    def __init__(self, settings, **answers):
+        super().__init__(**answers)
+        self.settings = settings
+
+    def run_local_command(self, command, *, timeout=30, input=None):
+        words = shlex.split(command)
+        if words[1:3] == ["configure", "get"]:
+            value = self.settings.get(words[3])
+            return _Result(value) if value else UNSET
+        return super().run_local_command(command, timeout=timeout, input=input)
+
+
+def _status(mod, ctx, **values):
+    return mod.AwsSsmBackend().editor_status(values, ctx)
+
+
+@buttons
+@pytest.mark.parametrize("settings, sign_out", [
+    ({"login_session": "arn"}, [["/opt/aws", "logout", "--profile", "p"]]),
+    ({"sso_session": "corp"}, [["/opt/aws", "sso", "logout"]]),
+    ({}, None),  # access keys
+])
+def test_account_row_signed_in(aws_mod, settings, sign_out):
+    status = _status(aws_mod, _SettingsCtx(settings, sts=IDENTITY), profile="p")
+    assert status.text == "mfat · 123456789012"
+    assert not status.suggested and not status.announce
+    if sign_out is None:
+        assert status.setup is None
+    else:
+        assert status.button == "Sign Out"
+        assert _words(status.setup.action.commands(None)) == sign_out
+
+
+@buttons
+def test_account_row_signed_out(aws_mod):
+    status = _status(aws_mod, _SettingsCtx({}, sts=NO_CREDENTIALS), region="eu-west-1")
+    assert (status.text, status.button) == ("Not signed in", "Sign In")
+    assert status.suggested and not status.announce
+    assert not status.setup.action.choices  # the region is known: one click
+
+
+@buttons
+def test_account_row_without_the_programs_announces_them(aws_mod, monkeypatch):
+    monkeypatch.setattr(aws_mod.shutil, "which", lambda name: None)
+    monkeypatch.setattr(aws_mod, "_is_flatpak", lambda: False)
+    status = _status(aws_mod, None)
+    assert status.announce and len(status.setup.links) == 2
+
+
+@buttons
+def test_account_row_shows_what_signing_in_cannot_mend(aws_mod):
+    with pytest.raises(RuntimeError, match="InvalidClientTokenId"):
+        _status(aws_mod, _SettingsCtx({}, sts=BAD_KEY))
+
+
+def test_an_empty_list_says_where_it_looked(aws_mod):
+    empty = dict(ssm=_Result('{"InstanceInformationList": []}'), ec2=_Result('{"Reservations": []}'))
+    with pytest.raises(aws_mod.ProtocolError, match=r"No machines in Europe \(Frankfurt\)"):
+        aws_mod.suggest_instances({}, _SettingsCtx({"region": "eu-central-1"}, **empty))
+    with pytest.raises(aws_mod.ProtocolError, match="No machines in mars-1"):
+        aws_mod.suggest_instances({"region": "mars-1"}, _SettingsCtx({}, **empty))
+
+
+def test_other_failures_never_offer_a_sign_in(aws_mod):
+    """Signing in does not mend a wrong access key."""
+    ctx = _AwsCtx(configure=UNSET, sts=BAD_KEY, ssm=BAD_KEY, ec2=BAD_KEY)
+    with pytest.raises(RuntimeError, match="InvalidClientTokenId") as error:
+        aws_mod.suggest_instances({}, ctx)
+    assert not isinstance(error.value, aws_mod.ProtocolError)
+    assert aws_mod.AwsSsmBackend().check_setup({}, ctx) is None
+    assert aws_mod.AwsSsmBackend().check_setup({}, _AwsCtx(sts=_Result("{}"))) is None
+
+
+def test_sign_in_without_the_dialog_names_the_command(aws_mod, monkeypatch):
+    import sshpilot.plugins.api as api
+
+    monkeypatch.delattr(api, "SetupAction", raising=False)
+    ctx = _AwsCtx(configure=UNSET, ssm=LOGIN_EXPIRED, ec2=LOGIN_EXPIRED)
+    with pytest.raises(aws_mod.ProtocolError, match="aws login --profile 'my prod'"):
+        aws_mod.suggest_instances({"profile": "my prod"}, ctx)
+
+
 def _ctx(registry_mod):
     from sshpilot.plugins.api import PluginContext
     return PluginContext(plugin_id="aws-ssm", app_config=None,

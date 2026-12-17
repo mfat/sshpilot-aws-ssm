@@ -1,7 +1,7 @@
 {
   "id": "aws-ssm",
   "name": "AWS SSM",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "api_version": 1,
   "protocols": [
     "ssm"
