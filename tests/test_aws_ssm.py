@@ -2,7 +2,9 @@
 registration is tested via the registry (template style). No GTK needed."""
 
 import importlib.util
+import json
 import os
+import shlex
 import sys
 
 import pytest
@@ -98,6 +100,95 @@ def test_activate_registers_protocol():
     registry_mod._registry = None
     mod.Plugin().activate(_ctx(registry_mod))
     assert registry_mod.protocol_registry().get_or_none("ssm") is not None
+
+
+def test_missing_aws_message_links_both_downloads(monkeypatch):
+    mod = _load()
+    monkeypatch.setattr(mod.shutil, "which", lambda name: None)
+    monkeypatch.setattr(mod, "_is_flatpak", lambda: False)
+    with pytest.raises(mod.ProtocolError) as error:
+        mod.AwsSsmBackend().build_spawn(_Conn(instance_id="i-9"), None)
+    assert "getting-started-install" in str(error.value)
+    assert "session-manager-working-with-install-plugin" in str(error.value)
+
+
+class _Result:
+    def __init__(self, stdout="", stderr="", exit_code=0):
+        self.stdout, self.stderr, self.exit_code = stdout, stderr, exit_code
+
+
+class _AwsCtx:
+    """Answers by the AWS service word in the command line."""
+
+    def __init__(self, **answers):
+        self.answers, self.commands = answers, []
+
+    def run_local_command(self, command, *, timeout=30, input=None):
+        self.commands.append(command)
+        return next(a for word, a in self.answers.items() if f" {word} " in command)
+
+
+MANAGED = json.dumps({"InstanceInformationList": [
+    {"InstanceId": "i-web", "PingStatus": "Online", "ComputerName": "ip-1.internal"},
+    {"InstanceId": "mi-office", "PingStatus": "Online", "Name": "office"},
+    {"InstanceId": "i-lost", "PingStatus": "ConnectionLost", "ComputerName": "x"},
+]})
+RUNNING = json.dumps({"Reservations": [{"Instances": [
+    {"InstanceId": "i-web", "Tags": [{"Key": "Name", "Value": "web"}]},
+    {"InstanceId": "i-bare"},
+]}]})
+DENIED = _Result(stderr="AccessDenied", exit_code=254)
+
+
+@pytest.fixture
+def aws_mod(monkeypatch):
+    mod = _load()
+    monkeypatch.setattr(mod.shutil, "which", lambda name: "/opt/aws")
+    return mod
+
+
+def test_instances_are_named_and_reachable_ones_come_first(aws_mod):
+    ctx = _AwsCtx(ssm=_Result(MANAGED), ec2=_Result(RUNNING))
+    found = aws_mod.suggest_instances({"profile": "my prod", "region": "eu-west-1"}, ctx)
+    assert found == [
+        ("mi-office", "office · mi-office"),
+        ("i-web", "web · i-web"),
+        ("i-bare", "i-bare (not reachable by Session Manager)"),
+    ]
+    for command in ctx.commands:
+        assert "my prod" in shlex.split(command)
+        assert "--region eu-west-1" in command
+
+
+def test_one_permission_is_enough(aws_mod):
+    assert aws_mod.suggest_instances({}, _AwsCtx(ssm=_Result(MANAGED), ec2=DENIED)) == [
+        ("i-web", "ip-1.internal · i-web"), ("mi-office", "office · mi-office")]
+    assert aws_mod.suggest_instances({}, _AwsCtx(ssm=DENIED, ec2=_Result(RUNNING))) == [
+        ("i-web", "web · i-web"), ("i-bare", "i-bare")]
+
+
+def test_both_lists_refused_shows_what_aws_said(aws_mod):
+    with pytest.raises(RuntimeError, match="AccessDenied"):
+        aws_mod.suggest_instances({}, _AwsCtx(ssm=DENIED, ec2=DENIED))
+
+
+def test_profiles(aws_mod):
+    ctx = _AwsCtx(configure=_Result("default\nprod\n"))
+    assert aws_mod.suggest_profiles({}, ctx) == [("default", "default"), ("prod", "prod")]
+
+
+def test_fields_still_load_on_an_sshpilot_without_suggestions(monkeypatch):
+    mod = _load()
+
+    class OldFieldSpec:
+        __dataclass_fields__ = {"key": None}
+
+        def __init__(self, key, label, kind="text", default=None, choices=None,
+                     placeholder="", required=False, group="general"):
+            self.key = key
+
+    monkeypatch.setattr(mod, "FieldSpec", OldFieldSpec)
+    assert len(mod.AwsSsmBackend().connection_fields()) == 4
 
 
 def _ctx(registry_mod):

@@ -16,10 +16,13 @@ Requires the AWS CLI v2 with the Session Manager plugin
 
 from __future__ import annotations
 
+import json
 import os
+import shlex
 import shutil
 import subprocess
-from typing import Any, Dict, List, Optional
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Dict, List, Tuple
 
 from sshpilot.plugins.api import (
     FieldSpec,
@@ -28,6 +31,17 @@ from sshpilot.plugins.api import (
     ProtocolError,
     SpawnSpec,
     SshPilotPlugin,
+)
+
+
+AWS_MISSING = (
+    "SSM connections need two programs from Amazon, and the AWS CLI ('aws') "
+    "is not installed.\n\n"
+    "AWS CLI v2:\n"
+    "https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html\n\n"
+    "Session Manager plugin:\n"
+    "https://docs.aws.amazon.com/systems-manager/latest/userguide/"
+    "session-manager-working-with-install-plugin.html"
 )
 
 
@@ -79,6 +93,105 @@ def build_ssm_argv(data: Dict[str, Any], aws_bin: str, *,
     return argv
 
 
+def _find_aws() -> Tuple[str, bool]:
+    """The AWS CLI to run, and whether it lives on the Flatpak host."""
+    aws = shutil.which("aws")
+    if aws:
+        return aws, False
+    if _is_flatpak() and _host_has("aws"):
+        return "aws", True
+    raise ProtocolError(AWS_MISSING)
+
+
+# --- suggestions for the connection editor (called off the UI thread) ---------
+
+def _command_line(argv: List[str]) -> str:
+    try:
+        from sshpilot.plugins.api import local_command_line
+    except ImportError:
+        return shlex.join(argv)
+    return local_command_line(argv)
+
+
+def _run_aws(ctx: Any, args: List[str]) -> str:
+    """Output of one read-only AWS CLI command; its own error text on failure."""
+    aws, _on_host = _find_aws()  # run_local_command reaches the host by itself
+    result = ctx.run_local_command(_command_line([aws, *args]), timeout=20)
+    if result.exit_code != 0:
+        raise RuntimeError((result.stderr or result.stdout or "").strip()
+                           or f"aws exited with status {result.exit_code}")
+    return result.stdout or ""
+
+
+def suggest_profiles(values: Dict[str, Any], ctx: Any) -> List[Tuple[str, str]]:
+    out = _run_aws(ctx, ["configure", "list-profiles"])
+    return [(name, name) for name in map(str.strip, out.splitlines()) if name]
+
+
+def suggest_instances(values: Dict[str, Any], ctx: Any) -> List[Tuple[str, str]]:
+    """Machines by name: those Session Manager reaches first, then the other
+    running ones, marked, so a missing machine explains itself.
+
+    The two lists need different AWS permissions. One of them is enough.
+    """
+    scope: List[str] = []
+    for key, flag in (("profile", "--profile"), ("region", "--region")):
+        value = (values.get(key) or "").strip()
+        if value:
+            scope += [flag, value]
+    scope += ["--output", "json"]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        managed = pool.submit(
+            _run_aws, ctx, ["ssm", "describe-instance-information", *scope])
+        running = pool.submit(
+            _run_aws, ctx, ["ec2", "describe-instances", "--filters",
+                            "Name=instance-state-name,Values=running", *scope])
+    if managed.exception() and running.exception():
+        raise managed.exception()
+    return merge_instances(
+        None if managed.exception() else managed.result(),
+        None if running.exception() else running.result())
+
+
+def merge_instances(managed_json: Any, running_json: Any) -> List[Tuple[str, str]]:
+    """``(instance id, label)`` pairs; ``None`` for a list AWS refused."""
+    names: Dict[str, str] = {}
+    for reservation in _items(running_json, "Reservations"):
+        for instance in reservation.get("Instances") or []:
+            tags = {t.get("Key"): t.get("Value") for t in instance.get("Tags") or []}
+            names[instance["InstanceId"]] = (tags.get("Name") or "").strip()
+
+    online: Dict[str, str] = {}
+    for info in _items(managed_json, "InstanceInformationList"):
+        if info.get("PingStatus") == "Online":
+            iid = info["InstanceId"]
+            online[iid] = (names.get(iid) or info.get("Name")
+                           or info.get("ComputerName") or "")
+
+    def rows(found: Dict[str, str], note: str = "") -> List[Tuple[str, str]]:
+        ordered = sorted(found.items(),
+                         key=lambda item: (not item[1], item[1].lower(), item[0]))
+        return [(iid, (f"{name} · {iid}" if name else iid) + note)
+                for iid, name in ordered]
+
+    others = {iid: name for iid, name in names.items() if iid not in online}
+    # Without the first list nothing is known about who is reachable.
+    note = "" if managed_json is None else " (not reachable by Session Manager)"
+    return rows(online) + rows(others, note)
+
+
+def _items(text: Any, key: str) -> List[Dict[str, Any]]:
+    return (json.loads(text).get(key) or []) if text and text.strip() else []
+
+
+def _suggest(provider: Any) -> Dict[str, Any]:
+    """``suggest=`` where this sshPilot knows it (plugin API 1.16)."""
+    if "suggest" in getattr(FieldSpec, "__dataclass_fields__", {}):
+        return {"suggest": provider}
+    return {}
+
+
 # --- protocol backend -------------------------------------------------------
 
 class AwsSsmBackend(ProtocolBackend):
@@ -93,13 +206,15 @@ class AwsSsmBackend(ProtocolBackend):
     def connection_fields(self) -> List[FieldSpec]:
         return [
             FieldSpec(key="instance_id", label="Instance ID", kind="text",
-                      required=True, placeholder="i-0123456789abcdef0"),
+                      required=True, placeholder="i-0123456789abcdef0",
+                      **_suggest(suggest_instances)),
             FieldSpec(key="profile", label="AWS profile", kind="text",
-                      placeholder="default", group="advanced"),
+                      placeholder="default", group="advanced",
+                      **_suggest(suggest_profiles)),
             FieldSpec(key="region", label="Region", kind="text",
                       placeholder="eu-central-1", group="advanced"),
             FieldSpec(key="document_name", label="SSM document", kind="text",
-                      placeholder="AWS-StartInteractiveCommand", group="advanced"),
+                      placeholder="(account default)", group="advanced"),
         ]
 
     def validate(self, data: Dict[str, Any]) -> List[str]:
@@ -113,14 +228,7 @@ class AwsSsmBackend(ProtocolBackend):
 
     def build_spawn(self, connection: Any, ctx: PluginContext) -> SpawnSpec:
         data = getattr(connection, "data", None) or {}
-        aws = shutil.which("aws")
-        flatpak_prefix = False
-        if not aws and _is_flatpak() and _host_has("aws"):
-            aws, flatpak_prefix = "aws", True
-        if not aws:
-            raise ProtocolError(
-                "The AWS CLI ('aws') is not installed. Install AWS CLI v2 and "
-                "the Session Manager plugin to use SSM connections.")
+        aws, flatpak_prefix = _find_aws()
         argv = build_ssm_argv(data, aws, flatpak_prefix=flatpak_prefix)
         return SpawnSpec(argv=argv, env=dict(os.environ))
 

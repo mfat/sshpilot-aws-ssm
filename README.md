@@ -11,8 +11,10 @@ aws ssm start-session --target <instance-id> [--profile …] [--region …] [--d
 
 ## Requirements
 
-- **AWS CLI v2** plus the **Session Manager plugin** (`session-manager-plugin`)
-  installed and on `PATH`.
+- **[AWS CLI v2](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html)**
+  plus Amazon's **[Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html)**
+  (`session-manager-plugin`), both installed and on `PATH`. They are two
+  separate downloads.
 - AWS credentials configured for the CLI (profiles, SSO, or environment).
   **This plugin stores no credentials** — auth is delegated entirely to the CLI.
 - Under Flatpak the host's `aws` is used via `flatpak-spawn --host` when it isn't
@@ -23,6 +25,15 @@ aws ssm start-session --target <instance-id> [--profile …] [--region …] [--d
 Enable the plugin (Preferences ▸ Plugins) and restart. In the connection dialog
 pick **AWS SSM** as the protocol, then set the instance id (and optionally
 profile / region / SSM document).
+
+The list button on **Instance ID** shows your machines by name, using the profile
+and region in the form; the one on **AWS profile** shows the profiles the AWS CLI
+knows (sshPilot 6.2.5 or later). The instance list needs the
+`ssm:DescribeInstanceInformation` permission, and `ec2:DescribeInstances` for the
+machines' names; with neither, type the id.
+
+Type `exit` to end a session. Closing the tab leaves it open on AWS until it
+times out, as closing any terminal running the AWS CLI does.
 
 ## Permissions
 

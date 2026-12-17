@@ -1,8 +1,11 @@
 {
   "id": "aws-ssm",
   "name": "AWS SSM",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "api_version": 1,
+  "protocols": [
+    "ssm"
+  ],
   "permissions": [
     "process"
   ]
