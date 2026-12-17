@@ -69,6 +69,13 @@ def test_validate():
         "instance_id", "profile", "region", "document_name"}
 
 
+def test_summary_is_the_instance_id():
+    """The app names a connection saved without a name after its summary."""
+    backend = _load().AwsSsmBackend()
+    assert backend.summary({"instance_id": " i-1 ", "region": "eu-west-1"}) == "i-1"
+    assert backend.summary({}) == ""
+
+
 def test_build_spawn_uses_which(monkeypatch):
     mod = _load()
     monkeypatch.setattr(mod.shutil, "which",

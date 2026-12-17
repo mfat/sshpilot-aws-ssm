@@ -107,6 +107,10 @@ class AwsSsmBackend(ProtocolBackend):
             return ["An instance id is required."]
         return []
 
+    def summary(self, data: Dict[str, Any]) -> str:
+        # Also the name a connection saved without one is given.
+        return (data.get("instance_id") or "").strip()
+
     def build_spawn(self, connection: Any, ctx: PluginContext) -> SpawnSpec:
         data = getattr(connection, "data", None) or {}
         aws = shutil.which("aws")
